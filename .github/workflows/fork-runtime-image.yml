@@ -1,0 +1,83 @@
+name: Fork Runtime Image (Ubuntu 24.04 XRT)
+
+on:
+  push:
+    branches:
+      - build/flm-npu-ghcr
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deb:
+    uses: ./.github/workflows/lin-build.yml
+    with:
+      variants: XRT-deb
+      deb-distros: first
+
+  runtime-image:
+    name: Build & Push ghcr.io runtime image
+    needs: deb
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Ubuntu 24.04 .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          pattern: flm-ubuntu24.04-*-deb
+          path: dist
+          merge-multiple: true
+
+      - name: Prepare runtime Dockerfile and tags
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la dist
+          deb_file=$(ls dist/fastflowlm_*_ubuntu24.04_amd64.deb | head -n 1)
+          cp "${deb_file}" dist/flm.deb
+          short_sha="${GITHUB_SHA:0:7}"
+          deb_ver=$(basename "${deb_file}" | sed -E 's/^fastflowlm_([^_]+)_ubuntu24\.04_amd64\.deb$/\1/' | tr '+~' '--')
+          owner=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${owner}/flm-npu"
+          {
+            echo "image=${image}"
+            echo "tags=${image}:${deb_ver},${image}:sha-${short_sha},${image}:latest-fix"
+          } >> "$GITHUB_OUTPUT"
+          cat <<'EOF' > dist/Dockerfile
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates curl gnupg software-properties-common \
+              && add-apt-repository -y ppa:lemonade-team/stable \
+              && apt-get update \
+              && apt-get install -y --no-install-recommends \
+                libxrt-npu2 libxrt-utils-npu \
+              && rm -rf /var/lib/apt/lists/*
+          COPY flm.deb /tmp/flm.deb
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends /tmp/flm.deb \
+              && rm -rf /tmp/flm.deb /var/lib/apt/lists/*
+          ENTRYPOINT ["flm"]
+          EOF
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push runtime image
+        uses: docker/build-push-action@v6
+        with:
+          context: dist
+          file: dist/Dockerfile
+          push: true
+          tags: ${{ steps.prep.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
