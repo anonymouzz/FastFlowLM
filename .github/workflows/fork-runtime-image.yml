@@ -1,0 +1,73 @@
+name: Fork Runtime Image (Ubuntu 24.04 XRT)
+
+on:
+  push:
+    branches:
+      - build/flm-runtime-image
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  FLM_VERSION: "1.0.18"
+
+jobs:
+  runtime-image:
+    name: Build & Push ghcr.io runtime image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download upstream release .deb and prepare runtime image
+        id: prep
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          deb="fastflowlm_${FLM_VERSION}_ubuntu24.04_amd64.deb"
+          curl -fSL -o "dist/${deb}" \
+            "https://github.com/ROCm/FastFlowLM/releases/download/v${FLM_VERSION}/${deb}"
+          cp "dist/${deb}" dist/flm.deb
+          sha256sum dist/flm.deb
+          owner=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          image="ghcr.io/${owner}/flm-npu"
+          {
+            echo "image=${image}"
+            echo "tags=${image}:${FLM_VERSION},${image}:sha-${GITHUB_SHA:0:7}"
+          } >> "$GITHUB_OUTPUT"
+          cat <<'EOF' > dist/Dockerfile
+          FROM ubuntu:24.04
+          ENV DEBIAN_FRONTEND=noninteractive
+          RUN apt-get update && apt-get install -y --no-install-recommends \
+                ca-certificates curl gnupg software-properties-common \
+              && add-apt-repository -y ppa:lemonade-team/stable \
+              && apt-get update \
+              && apt-get install -y --no-install-recommends \
+                libxrt-npu2 libxrt-utils-npu \
+              && rm -rf /var/lib/apt/lists/*
+          COPY flm.deb /tmp/flm.deb
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends /tmp/flm.deb \
+              && rm -rf /tmp/flm.deb /var/lib/apt/lists/*
+          ENTRYPOINT ["flm"]
+          EOF
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push runtime image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: dist
+          file: dist/Dockerfile
+          push: true
+          tags: ${{ steps.prep.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
